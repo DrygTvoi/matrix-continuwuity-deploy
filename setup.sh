@@ -254,7 +254,7 @@ load_saved_hosts() {
   saved_domain="$(existing_server_name)"
   [[ -n "$saved_domain" ]] || return 0
   [[ "${saved_domain,,}" == "${DOMAIN,,}" ]] || return 0
-  for var in ELEMENT_HOST CALL_HOST SFU_HOST TURN_HOST NTFY_HOST STATUS_HOST BRIDGE_HOST; do
+  for var in ELEMENT_HOST CALL_HOST SFU_HOST TURN_HOST NTFY_HOST STATUS_HOST BRIDGE_HOST HOMESERVER_HOST; do
     if [[ -z "${!var}" ]]; then
       printf -v "$var" '%s' "$(saved_env_value "$var")"
     fi
@@ -777,28 +777,47 @@ check_compose_version() {
   fi
 }
 
-check_dns() {
-  local resolved
-  [[ -n "${SERVER_IP:-}" ]] || return 0
-  resolved="$(python3 -c '
+resolve_host() {
+  python3 -c '
 import socket, sys
 try:
     infos = socket.getaddrinfo(sys.argv[1], None, socket.AF_INET)
 except OSError:
     sys.exit(1)
 print(" ".join(sorted({i[4][0] for i in infos})))
-' "$DOMAIN" 2>/dev/null || true)"
+' "$1" 2>/dev/null || true
+}
+
+check_dns() {
+  local resolved
+  [[ -n "${SERVER_IP:-}" ]] || return 0
+
+  # HOMESERVER_HOST is where Caddy actually binds/certs: this one must point here.
+  resolved="$(resolve_host "$HOMESERVER_HOST")"
   if [[ -z "$resolved" ]]; then
-    warn "DNS for ${DOMAIN} does not resolve yet; Caddy needs it before requesting certificates."
-    return 0
+    warn "DNS for ${HOMESERVER_HOST} does not resolve yet; Caddy needs it before requesting certificates."
+  else
+    case " $resolved " in
+      *" ${SERVER_IP} "*) ;;
+      *)
+        warn "DNS for ${HOMESERVER_HOST} resolves to ${resolved}, not ${SERVER_IP}."
+        warn "If a CDN, tunnel or another proxy fronts this server, use PROXY_MODE=external."
+        ;;
+    esac
   fi
-  case " $resolved " in
-    *" ${SERVER_IP} "*) ;;
-    *)
-      warn "DNS for ${DOMAIN} resolves to ${resolved}, not ${SERVER_IP}."
-      warn "If a CDN, tunnel or another proxy fronts this server, use PROXY_MODE=external."
-      ;;
-  esac
+
+  # DOMAIN only needs to resolve ANYWHERE when it is not the homeserver's own
+  # address: it just has to serve .well-known/matrix/{server,client} pointing at
+  # HOMESERVER_HOST. Resolving to this server is fine too (co-located), but not
+  # required, so this check never fails the setup, only informs.
+  if [[ "${DOMAIN,,}" != "${HOMESERVER_HOST,,}" ]]; then
+    resolved="$(resolve_host "$DOMAIN")"
+    if [[ -z "$resolved" ]]; then
+      warn "DNS for ${DOMAIN} does not resolve yet. It does not need to point here, but it" 
+      warn "does need to serve .well-known/matrix/server and .well-known/matrix/client" 
+      warn "delegating to ${HOMESERVER_HOST} (see README: Identity domain on another host)."
+    fi
+  fi
 }
 
 port_owner_is_stack() {
@@ -828,15 +847,17 @@ validate_hostnames() {
     err "Invalid domain: ${DOMAIN}"
     exit 1
   fi
-  for var in ELEMENT_HOST CALL_HOST SFU_HOST TURN_HOST NTFY_HOST STATUS_HOST BRIDGE_HOST; do
+  for var in ELEMENT_HOST CALL_HOST SFU_HOST TURN_HOST NTFY_HOST STATUS_HOST BRIDGE_HOST HOMESERVER_HOST; do
     value="${!var}"
     if ! is_valid_hostname "$value"; then
       err "Invalid hostname in ${var}: ${value}"
       exit 1
     fi
   done
-  dup="$(printf '%s\n' "$DOMAIN" "$ELEMENT_HOST" "$CALL_HOST" "$SFU_HOST" \
-    "$TURN_HOST" "$NTFY_HOST" "$STATUS_HOST" "$BRIDGE_HOST" | sort | uniq -d)"
+  # HOMESERVER_HOST is deliberately allowed to equal DOMAIN (the old, co-located
+  # behavior) but must not collide with any OTHER service hostname.
+  dup="$(printf '%s\n' "$ELEMENT_HOST" "$CALL_HOST" "$SFU_HOST" \
+    "$TURN_HOST" "$NTFY_HOST" "$STATUS_HOST" "$BRIDGE_HOST" "$HOMESERVER_HOST" | sort | uniq -d)"
   if [[ -n "$dup" ]]; then
     err "Duplicate hostnames: $(printf '%s' "$dup" | tr '\n' ' ')"
     exit 1
@@ -924,6 +945,7 @@ gather_settings() {
       NTFY_HOST="$(ask "ntfy host" "${NTFY_HOST:-ntfy.${DOMAIN}}")"
       STATUS_HOST="$(ask "Uptime Kuma host" "${STATUS_HOST:-status.${DOMAIN}}")"
       BRIDGE_HOST="$(ask "Bridge host" "${BRIDGE_HOST:-bridge.${DOMAIN}}")"
+      HOMESERVER_HOST="$(ask "Homeserver API host (only if different from the main domain)" "${HOMESERVER_HOST:-${DOMAIN}}")"
     fi
   fi
 
@@ -935,6 +957,11 @@ gather_settings() {
   NTFY_HOST="${NTFY_HOST:-ntfy.${DOMAIN}}"
   STATUS_HOST="${STATUS_HOST:-status.${DOMAIN}}"
   BRIDGE_HOST="${BRIDGE_HOST:-bridge.${DOMAIN}}"
+  # The actual network address Caddy binds/certs for the homeserver API. Defaults
+  # to DOMAIN (old behavior: identity domain == deploy host). Set it separately
+  # (e.g. matrix.${DOMAIN}) when DOMAIN itself is hosted elsewhere and only
+  # delegates here via .well-known/matrix/server and .well-known/matrix/client.
+  HOMESERVER_HOST="${HOMESERVER_HOST:-${DOMAIN}}"
 
   local _host_var _host_value
   for _host_var in ELEMENT_HOST CALL_HOST SFU_HOST TURN_HOST NTFY_HOST STATUS_HOST BRIDGE_HOST; do
@@ -1098,6 +1125,7 @@ TURN_HOST=${TURN_HOST}
 NTFY_HOST=${NTFY_HOST}
 STATUS_HOST=${STATUS_HOST}
 BRIDGE_HOST=${BRIDGE_HOST}
+HOMESERVER_HOST=${HOMESERVER_HOST}
 
 # Reverse proxy: bundled Caddy on 80/443, or this stack's Caddy behind an
 # existing proxy on an internal port (external).
@@ -1184,8 +1212,8 @@ database_backups_to_keep = 7
 log = "info"
 
 [global.well_known]
-client = "https://${DOMAIN}"
-server = "${DOMAIN}:443"
+client = "https://${HOMESERVER_HOST}"
+server = "${HOMESERVER_HOST}:443"
 
 [global.matrix_rtc]
 foci = [
@@ -1257,7 +1285,7 @@ EOF
 {
   "default_server_config": {
     "m.homeserver": {
-      "base_url": "https://${DOMAIN}",
+      "base_url": "https://${HOMESERVER_HOST}",
       "server_name": "${DOMAIN}"
     }
   },
@@ -1282,7 +1310,7 @@ EOF
 {
   "default_server_config": {
     "m.homeserver": {
-      "base_url": "https://${DOMAIN}",
+      "base_url": "https://${HOMESERVER_HOST}",
       "server_name": "${DOMAIN}"
     }
   },
@@ -1408,7 +1436,7 @@ ${site_prefix}${BRIDGE_HOST} {
   cat > config/Caddyfile <<EOF
 ${global_block}
 
-${site_prefix}${DOMAIN} {
+${site_prefix}${HOMESERVER_HOST} {
     encode zstd gzip
     log {
         output file /data/logs/access-hs.log {
@@ -1428,7 +1456,7 @@ ${site_prefix}${DOMAIN} {
         reverse_proxy continuwuity:8008
     }
     handle {
-        respond "Matrix homeserver ${DOMAIN}" 200
+        respond "Matrix homeserver ${DOMAIN} (API at ${HOMESERVER_HOST})" 200
     }
 }
 
@@ -1709,7 +1737,7 @@ $(for host in "${hosts[@]}"; do printf '   - %s\n' "$host"; done)
 3. Reload your proxy, then run: docker compose up -d
    (running ./setup.sh again is also fine).
 4. Check that the homeserver answers:
-   curl https://${DOMAIN}/_matrix/client/versions
+   curl https://${HOMESERVER_HOST}/_matrix/client/versions
 
 The bundled Caddy is reachable at ${PROXY_UPSTREAM} and is not exposed
 publicly. If your proxy runs in Docker and cannot reach that address, attach
@@ -1807,7 +1835,15 @@ print_dns() {
   step "DNS — required records"
   echo
   echo -e "  ${BOLD}Hostname${NC}                         ${BOLD}Type${NC}  ${BOLD}Value${NC}"
-  printf "  %-32s A     %s\n" "${DOMAIN}" "$SERVER_IP"
+  printf "  %-32s A     %s\n" "${HOMESERVER_HOST}" "$SERVER_IP"
+  if [[ "${DOMAIN,,}" != "${HOMESERVER_HOST,,}" ]]; then
+    echo
+    warn "${DOMAIN} is the identity domain (user IDs @user:${DOMAIN}) and does NOT need"
+    warn "an A record here. It only needs to serve, from wherever it is already hosted:"
+    warn "  GET /.well-known/matrix/server -> {\"m.server\": \"${HOMESERVER_HOST}:443\"}"
+    warn "  GET /.well-known/matrix/client -> {\"m.homeserver\":{\"base_url\":\"https://${HOMESERVER_HOST}\"}}"
+    echo
+  fi
   printf "  %-32s A     %s\n" "${ELEMENT_HOST}" "$SERVER_IP"
   printf "  %-32s A     %s\n" "${CALL_HOST}" "$SERVER_IP"
   printf "  %-32s A     %s\n" "${SFU_HOST}" "$SERVER_IP"
@@ -1871,13 +1907,13 @@ start_stack() {
   ok "Core services started"
 
   if [[ "$PROXY_MODE" == "external" ]]; then
-    info "Waiting for the homeserver through your existing proxy on https://${DOMAIN} ..."
+    info "Waiting for the homeserver through your existing proxy on https://${HOMESERVER_HOST} ..."
   else
-    info "Waiting for the homeserver to answer on https://${DOMAIN} ..."
+    info "Waiting for the homeserver to answer on https://${HOMESERVER_HOST} ..."
   fi
   local i homeserver_up=0
   for i in $(seq 1 60); do
-    if curl -4 -fsS --max-time 5 "https://${DOMAIN}/_matrix/client/versions" >/dev/null 2>&1; then
+    if curl -4 -fsS --max-time 5 "https://${HOMESERVER_HOST}/_matrix/client/versions" >/dev/null 2>&1; then
       homeserver_up=1
       break
     fi
@@ -1916,7 +1952,7 @@ print_summary() {
     warn "Nothing was started (--no-start). Run: docker compose up -d"
   fi
   echo
-  echo -e "  Homeserver   : ${CYAN}https://${DOMAIN}${NC}"
+  echo -e "  Homeserver   : ${CYAN}https://${HOMESERVER_HOST}${NC} (identity: @user:${DOMAIN})"
   echo -e "  Element Web  : ${CYAN}https://${ELEMENT_HOST}${NC}"
   echo -e "  Element Call : ${CYAN}https://${CALL_HOST}${NC}"
   echo -e "  SFU          : ${CYAN}https://${SFU_HOST}${NC}"

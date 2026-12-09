@@ -106,6 +106,33 @@ on later runs while `SERVER_NAME` stays the same. The main `SERVER_NAME`
 remains a single Matrix domain; additional domains for the homeserver itself
 would be aliases delegating to it, not extra server names.
 
+## Identity domain on another host
+
+By default `SERVER_NAME` (the domain in user IDs, `@user:SERVER_NAME`) is also
+where this stack's Caddy binds and gets a certificate for the homeserver API.
+If that domain already has its own site on a different server, set
+`HOMESERVER_HOST` to a separate hostname this stack actually owns (for example
+`matrix.<domain>`), and add two routes to the *existing* site on the identity
+domain:
+
+```
+GET /.well-known/matrix/server  ->  {"m.server": "<HOMESERVER_HOST>:443"}
+GET /.well-known/matrix/client  ->  {"m.homeserver": {"base_url": "https://<HOMESERVER_HOST>"}}
+```
+
+(serve the client one with `Content-Type: application/json` and
+`Access-Control-Allow-Origin: *`; nginx example: a `location` block per path,
+each with `default_type application/json; return 200 '...'`; Caddy example:
+`respond` with the same body in a matching route.)
+
+User IDs, room aliases and the public-facing name stay the clean
+`@user:<domain>` — clients and federating servers look up the identity
+domain's `.well-known` first and are redirected to `HOMESERVER_HOST` for every
+actual API call, so none of this stack's own traffic ever passes through the
+identity domain's server. `HOMESERVER_HOST` still needs its own DNS A record
+pointing at this server (`setup.sh` prints it under "DNS — required
+records"); the identity domain itself does not.
+
 ## DNS records
 
 All records point at the server's public IP. The names below are the defaults;
@@ -113,7 +140,7 @@ with custom hostnames use those instead:
 
 | Hostname | Purpose |
 |---|---|
-| `<domain>` | homeserver API, `.well-known`, federation on 443 |
+| `<domain>` (or `HOMESERVER_HOST` if set, see above) | homeserver API, `.well-known`, federation on 443 |
 | `element.<domain>` | Element Web |
 | `call.<domain>` | Element Call |
 | `sfu.<domain>` | LiveKit + lk-jwt-service |
